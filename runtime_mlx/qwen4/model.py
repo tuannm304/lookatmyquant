@@ -1024,6 +1024,21 @@ def _cold_read_pool() -> ThreadPoolExecutor:
     return _COLD_READ_POOL
 
 
+@lru_cache(maxsize=4096)
+def _u32_const(*vals: int) -> mx.array:
+    """A small uint32 kernel argument, built once: a fresh array per expert call costs host time in decode."""
+    a = mx.array(list(vals), dtype=mx.uint32)
+    mx.eval(a)
+    return a
+
+
+@lru_cache(maxsize=_MAX_ROUTED_SLOTS + 1)
+def _zeros_u32(count: int) -> mx.array:
+    a = mx.zeros(count, mx.uint32)
+    mx.eval(a)
+    return a
+
+
 @lru_cache(maxsize=_MAX_ROUTED_SLOTS)
 def _single_expert_plan(count: int) -> mx.array:
     """The grouped prefill kernel's routing plan when every row uses slot zero."""
@@ -1064,7 +1079,7 @@ class _StreamedMoESide:
         if fmt == "nvfp4r":
             fid = FK_FMT_ID["nvfp4"]
             fids, scales = (fid,), self.tables[0]
-            extra = [x, weights["block_scales"], _u32(0), weights["outer"].reshape(1), *self.nv_tables]
+            extra = [x, weights["block_scales"], _u32_const(0), weights["outer"].reshape(1), *self.nv_tables]
         else:
             fid = FK_FMT_ID[fmt]
             fids, scales, extra = self.fids, weights["scales"].astype(mx.float16), []
@@ -1079,15 +1094,15 @@ class _StreamedMoESide:
         if routed_slots <= 8:
             sg, ntg = (4, 60) if _is_m4() else (8, 160)
             kernel = _make_unified_moe_kernel(self.n, fids, "t1", rps=4, sg=sg)
-            route = [mx.zeros(count, mx.uint32), _u32(self.m, count, 1, ntg)]
+            route = [_zeros_u32(count), _u32_const(self.m, count, 1, ntg)]
         else:
             sg, ntg = 8, 160
             lpr = 16 if _is_m4() and self.n == 2304 and routed_slots > 32 else 8
             kernel = _make_unified_moe_kernel(self.n, fids, "grouped", rps=2 if _is_m4() else 4, sg=sg, lpr=lpr)
             plan = _single_expert_plan(count)
-            route = [plan, _u32(self.m, 1, ntg, 1 + plan.size // 2)]
+            route = [plan, _u32_const(self.m, 1, ntg, 1 + plan.size // 2)]
         return kernel(
-            inputs=[x, weights["codes"].view(mx.uint32), scales, _u32(fid), _u32(0), _u32(0),
+            inputs=[x, weights["codes"].view(mx.uint32), scales, _u32_const(fid), _u32_const(0), _u32_const(0),
                     *self.tables, *route, *extra],
             grid=(ntg * sg * 32, 1, 1), threadgroup=(sg * 32, 1, 1),
             output_shapes=[(count, self.m)], output_dtypes=[mx.float32],
@@ -1285,6 +1300,33 @@ class PackedQwen4MoEMLX:
             self._init_fast_mlx_moe(em, fast_luts)
         elif self.is_split:
             mx.eval(self.gu_slabs, self.dn_slabs, self.gu_s_in, self.router_w)
+            if self._streamed_sides:
+                self._split_hot_slabs()
+
+    _hot_experts = None
+
+    def _split_hot_slabs(self):
+        """Keep each resident expert of a split layer as its own arrays instead of a slab row. Indexing a slab row
+        added Gather/Squeeze nodes to every expert call (21 graph nodes instead of 7) and copied its codes each time.
+        Same memory: the slabs are released."""
+        experts = {}
+        for e in np.flatnonzero(self.gu_slot >= 0):
+            e = int(e)
+            gf, df = ID_TO_FMT[int(self.gu_fmt[e])], ID_TO_FMT[int(self.dn_fmt[e])]
+            gu = {k: mx.contiguous(v[int(self.gu_slot[e])]) for k, v in self.gu_slabs[gf].items()}
+            dn = {k: mx.contiguous(v[int(self.dn_slot[e])]) for k, v in self.dn_slabs[df].items()}
+            experts[e] = (self._streamed_scales("gu", gu), self._streamed_scales("dn", dn))
+        mx.eval([list(gu.values()) + list(dn.values()) for gu, dn in experts.values()])
+        self._hot_experts = experts
+        self.gu_slabs.clear()
+        self.dn_slabs.clear()
+        mx.clear_cache()
+
+    def _streamed_scales(self, side, weights):
+        # The streamed kernel reads f16 scales; convert once instead of on every call.
+        if side in self._streamed_sides and "scales" in weights:
+            weights["scales"] = weights["scales"].astype(mx.float16)
+        return weights
 
     def _unpack_output_signs(self, side, fmt, bits, width):
         if bits is None or fmt in self._disabled_out_rot[side]:
@@ -1376,7 +1418,9 @@ class PackedQwen4MoEMLX:
         return weights
 
     def _build_cold_expert(self, raw):
-        return build_expert_slabs(raw, self.H, self.I, mx.array, self._disabled_out_rot)
+        # One expert's arrays as used by the kernels (no leading slab row to index on every call).
+        slabs = build_expert_slabs(raw, self.H, self.I, lambda v: mx.array(v[0]), self._disabled_out_rot)
+        return {side: self._streamed_scales(side, slabs[side]) for side in ("gu", "dn")}
 
     def _expert_weights(self, e, cold=None):
         gf, df = ID_TO_FMT[int(self.gu_fmt[e])], ID_TO_FMT[int(self.dn_fmt[e])]
@@ -1385,12 +1429,14 @@ class PackedQwen4MoEMLX:
             dn = self._unified_weights(e, df, self._dn_side, self._dn_s_blk_all, self._dn_s_out_all, self._dn_out_mask)
             dn["s_in"] = self._dn_s_in_all[e]
         elif self.gu_slot[e] >= 0:
-            gu = {k: v[self.gu_slot[e]] for k, v in self.gu_slabs[gf].items()}
-            dn = {k: v[self.dn_slot[e]] for k, v in self.dn_slabs[df].items()}
+            if self._hot_experts is not None:
+                gu, dn = self._hot_experts[int(e)]
+            else:
+                gu = {k: v[self.gu_slot[e]] for k, v in self.gu_slabs[gf].items()}
+                dn = {k: v[self.dn_slot[e]] for k, v in self.dn_slabs[df].items()}
         else:
-            slabs = cold if cold is not None else self.cold_store.get_expert_device(self.layer_idx, e, self._build_cold_expert)
-            gu = {k: v[0] for k, v in slabs["gu"].items()}
-            dn = {k: v[0] for k, v in slabs["dn"].items()}
+            weights = cold if cold is not None else self.cold_store.get_expert_device(self.layer_idx, e, self._build_cold_expert)
+            gu, dn = weights["gu"], weights["dn"]
         return gf, df, gu, dn
 
     def _run_one_expert(self, e: int, x: mx.array, xr_gu: mx.array, routed_slots: int, cold=None):
@@ -1412,6 +1458,12 @@ class PackedQwen4MoEMLX:
                                      m, n, s_in=weights.get("s_in"), s_out=signs, pre_rotated=xr is not None)
 
         gu_out = project("gu", gf, gu, x, xr_gu, 2 * self.I, self.H, self.gu_luts).astype(x.dtype)
+        if (self.I == 512 and df != "nvfp4r" and "dn" in self._streamed_sides and not self._training_mode
+                and mx.default_device() == mx.gpu):
+            # One kernel for SwiGLU + input rotation + f16 output, as `_fast_experts` does for whole packs.
+            y = self._streamed_sides["dn"](_qwen4_swiglu_rht512(gu_out, dn["s_in"]), df, dn, routed_slots)
+            signs = dn.get("s_out")
+            return (_rot_apply_vec(y, signs, transpose=True) if signs is not None else y), gu_out
         mid = _pc_swiglu_c(gu_out, self.I)
         return project("dn", df, dn, mid, None, self.H, self.I, self.dn_luts), gu_out
 
@@ -1600,6 +1652,8 @@ class PackedQwen4MoEMLX:
                 submitted += 1
 
         read_ahead()
+        if "gu" in self._streamed_sides:
+            xr_all = xr_all.astype(mx.float16)  # the gu kernel converts to f16: once per layer, not per expert
         mx.async_eval(xr_all, sh, top_w)  # the shared expert and the rotation run while the first reads finish
         single = N == 1  # one-token decode: every routed expert sees the whole input
         positions, outputs, pending, batch = [], [], [], []
